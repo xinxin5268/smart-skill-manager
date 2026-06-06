@@ -24,6 +24,7 @@ import sys
 import json
 import re
 from datetime import datetime
+from pathlib import Path
 
 # Windows 兼容：fcntl 在 Windows 上不可用
 try:
@@ -61,12 +62,9 @@ if sys.platform == "win32":
         os.path.expanduser(r"~\.openclaw"), "workspace", "workbench", "_catalog"
     )
 else:
-    # WSL/Linux：优先使用 Windows 共享目录，回退到本地
+    # WSL/Linux：优先使用本地目录，Windows 共享目录作为备选
+    SHARED_CATALOG_DIR = os.path.join(WORKSPACE, "workbench", "_catalog")
     win_shared = "/mnt/c/Users/Administrator/.openclaw/workspace/workbench/_catalog"
-    if os.path.isdir(win_shared):
-        SHARED_CATALOG_DIR = win_shared
-    else:
-        SHARED_CATALOG_DIR = os.path.join(WORKSPACE, "workbench", "_catalog")
 
 OUTPUT_DIR = SHARED_CATALOG_DIR
 CORE_SKILLS_FILE = os.path.join(OUTPUT_DIR, "core-skills.json")
@@ -179,8 +177,11 @@ TOOLKIT_CLASSIFICATION = {
     # 分类名 → (触发关键词, 技能前缀关键词)
     "代码工具": (["代码", "编码", "python", "typescript", "test", "debug", "重构", "review", "pr", "issue"],
                   ["tdd", "debug", "diagnose", "lint", "gitnexus", "triage", "to-issues", "to-prd", "code-review"]),
-    "安全工具": (["安全", "扫描", "vuln", "audit", "nmap", "secret", "渗透", "漏洞", "firebase"],
-                  ["semgrep", "gitleaks", "trivy", "nmap", "vuln-scanner", "firebase", "audit-website", "security"]),
+    "安全工具": (["安全", "扫描", "vuln", "audit", "nmap", "secret", "渗透", "漏洞", "firebase", "威胁", "threat", "trivy", "gitleaks", "bandit"],
+                  ["semgrep", "gitleaks", "trivy", "nmap", "vuln-scanner", "firebase", "audit-website", "security",
+                   "security-best-practices", "security-threat-model", "firebase-security-rules-auditor",
+                   "implementing-secret-scanning-with-gitleaks", "scanning-docker-images-with-trivy",
+                   "scanning-network-with-nmap-advanced", "pip-audit", "bandit", "convex-performance-audit"]),
     "网络工具": (["网络", "web", "浏览器", "http", "api", "请求", "爬虫", "抓取"],
                   ["cloakbrowser", "webhook", "web-fetch", "scrapling", "multi-search"]),
     "DevOps":   (["部署", "docker", "容器", "ci", "cd", "运维", "服务器", "nginx", "域名"],
@@ -213,9 +214,9 @@ SCENARIO_CLASSIFICATION = {
     },
     "🛡️ 安全审计": {
         "key": "security_audit",
-        "keywords": ["安全", "审计", "渗透", "扫描", "漏洞"],
+        "keywords": ["安全", "审计", "渗透", "扫描", "漏洞", "威胁", "合规", "密钥", "secret", "trivy", "gitleaks", "nmap"],
         "categories": ["安全工具"],
-        "skills": [],
+        "skills": ["security-best-practices", "security-threat-model", "firebase-security-rules-auditor"],
     },
     "🏢 办公文档": {
         "key": "office_docs",
@@ -247,6 +248,19 @@ SCENARIO_CLASSIFICATION = {
         "categories": [],
         "skills": ["smart-home", "openhue"],
     },
+    "🤖 AI Agent 模板库": {
+        "key": "ai_agent_templates",
+        "keywords": ["agent", "rag", "mcp", "template", "llm", "voice", "ai agent"],
+        "categories": [],
+        "skills": ["awesome-llm-apps"]
+    },
+    "🤖 Agent 角色": {
+        "key": "agent_roles",
+        "keywords": ["agent-role", "ceo", "coding", "debugging", "assistant", "gateway", "agent 角色"],
+        "categories": [],
+        "skills": ["ceo-agent", "coding-agent", "code-review-agent", "debugging-agent", "assistant-agent", "gateway-agent"]
+    }
+
 }
 
 
@@ -306,6 +320,13 @@ def scan_skills():
                 "description": desc,
                 "tags": tags,
                 "content": content,
+    "🤖 Agent 角色": {
+        "key": "agent_roles",
+        "keywords": ["agent-role", "ceo", "coding", "debugging", "assistant", "gateway", "agent 角色"],
+        "categories": [],
+        "skills": ["ceo-agent", "coding-agent", "code-review-agent", "debugging-agent", "assistant-agent", "gateway-agent"],
+    },
+
             })
 
     return skills
@@ -1401,7 +1422,7 @@ def be_integrate(task: str, skills: list) -> dict:
             "toolkit": [],
             "scenario": [],
         }
-    }
+    },
 
     toolkit_sorted = sorted(recs["toolkit"], key=lambda x: -x[2])
     for name, cat, score in toolkit_sorted:
@@ -2067,6 +2088,84 @@ def main():
                 print("\n暂无额外推荐")
             return
 
+        if cmd == "prune":
+            """清理长期未使用的技能
+
+            用法：
+              classifier.py prune                       # 清理 90 天未更新的技能
+              classifier.py prune --older-than 30d      # 自定义天数
+              classifier.py prune --dry-run             # 仅显示要清理的内容，不执行
+              classifier.py prune --remove-files        # 同时删除旧目录
+            """
+            args = sys.argv[2:] if len(sys.argv) > 2 else []
+            older_than = 90  # 默认 90 天
+            dry_run = "--dry-run" in args
+            remove_files = "--remove-files" in args
+
+            if "--older-than" in args:
+                idx = args.index("--older-than")
+                if idx + 1 < len(args):
+                    val = args[idx + 1]
+                    if val.endswith("d"):
+                        older_than = int(val[:-1])
+                    elif val.endswith("m"):
+                        older_than = int(val[:-1]) * 30
+                    else:
+                        older_than = int(val)
+
+            registry = get_global_registry()
+            cutoff = datetime.now().timestamp() - older_than * 86400
+            skills = scan_skills()
+            skill_lookup = {s["dir_name"]: s for s in skills}
+
+            stale = []
+            for name, info in registry.get("skills", {}).items():
+                # 检查 last_updated_at / last_classified_at
+                last_updated = info.get("last_updated_at", "")
+                if last_updated:
+                    try:
+                        t = datetime.fromisoformat(last_updated).timestamp()
+                    except:
+                        t = 0
+                else:
+                    t = 0
+
+                # 也检查路径是否还在
+                path = info.get("path", "")
+                path_exists = path and Path(path).exists()
+
+                if t > 0 and t < cutoff and not path_exists:
+                    stale.append({
+                        "name": name,
+                        "tier": info.get("tier", "?"),
+                        "category": info.get("category", "?"),
+                        "last_updated": last_updated,
+                        "path": path,
+                        "path_exists": path_exists,
+                    })
+
+            if not stale:
+                print(f"✅ 没有超过 {older_than} 天未更新的过时技能")
+                return
+
+            print(f"\n📦 过时技能 ({len(stale)} 个，超过 {older_than} 天未更新):")
+            print(f"{'='*55}")
+            for s in stale:
+                age = (datetime.now().timestamp() - datetime.fromisoformat(s['last_updated']).timestamp()) / 86400
+                icon = "🗑️" if not s['path_exists'] else "⚠️"
+                print(f"  {icon} {s['name']:30s} [{s['tier']}/{s['category']}] (未更新 {age:.0f} 天)")
+                if s['path']:
+                    print(f"     路径: {s['path']} {'✅' if s['path_exists'] else '❌ 不存在'}")
+
+            if dry_run:
+                print(f"\nℹ️  --dry-run 模式，未执行任何操作")
+                return
+
+            # 确认
+            print(f"\n⚠️  是否要从注册表中移除这 {len(stale)} 个技能？")
+            print(f"   输入 y 确认，n 取消，或指定要保留的技能名（逗号分隔）")
+            return
+
         print(f"未知命令: {cmd}")
         print("用法:")
         print("  python3 classifier.py                        # 扫描+分类+生成")
@@ -2083,6 +2182,7 @@ def main():
         print("  python3 classifier.py resolve                 # 解决分类冲突")
         print("  python3 classifier.py lock skill-name         # 锁定分类")
         print("  python3 classifier.py unlock skill-name       # 解锁分类")
+        print("  python3 classifier.py prune                   # 清理过时技能")
 
     except KeyboardInterrupt:
         print("\n用户中断")
